@@ -116,9 +116,20 @@ function Initialize-MSALAssemblies {
                 Write-Verbose "Neither nuget cache nor Az.Accounts module found for MSAL"
                 return $false
             }
-            Import-Module Az.Accounts -ErrorAction SilentlyContinue -Verbose:$false
-        }
 
+            # Use the MSAL DLLs that ship with Az.Accounts without importing the module (import takes seconds)
+            $foundMsal = Get-ChildItem -Path $AzAccountsModule.ModuleBase -Filter "Microsoft.Identity.Client.dll" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($foundMsal) {
+                $msalDll = $foundMsal.FullName
+                $abstractionsDll = Join-Path $foundMsal.DirectoryName "Microsoft.IdentityModel.Abstractions.dll"
+            } else {
+                Import-Module Az.Accounts -ErrorAction SilentlyContinue -Verbose:$false
+            }
+        }
+    }
+
+    # Az.Accounts is already imported (or its DLLs were not where expected): find MSAL via its loaded assemblies
+    if (-not $msalDll -or -not (Test-Path $msalDll)) {
         $LoadedAssemblies = [System.AppDomain]::CurrentDomain.GetAssemblies() | Select-Object -ExpandProperty Location -ErrorAction SilentlyContinue
         # Cross-platform regex - match both forward and back slashes
         $AzureCommon = $LoadedAssemblies | Where-Object { $_ -match "[/\\]Modules[/\\]Az.Accounts[/\\]" -and $_ -match "Microsoft.Azure.Common" }
@@ -526,6 +537,41 @@ function Show-NoWorkflowsAndWaitForExit {
     } while ($true)
 }
 
+# Calls the Graph directory role management API without needing the Microsoft.Graph.Identity.Governance module
+function Invoke-PIMDirectoryRequest {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Resource,
+        [string]$Method = 'GET',
+        [hashtable]$Body,
+        [switch]$All
+    )
+
+    $uri = "https://graph.microsoft.com/v1.0/roleManagement/directory/$Resource"
+    try {
+        if ($Method -ne 'GET') {
+            return Invoke-MgGraphRequest -Method $Method -Uri $uri -Body $Body -ContentType "application/json" -OutputType PSObject -ErrorAction Stop
+        }
+
+        do {
+            $response = Invoke-MgGraphRequest -Method GET -Uri $uri -OutputType PSObject -ErrorAction Stop
+            if ($response.PSObject.Properties['value']) { $response.value } else { $response }
+            $uri = if ($All) { $response.'@odata.nextLink' } else { $null }
+        } while ($uri)
+    } catch {
+        # Invoke-MgGraphRequest puts the Graph error code only in ErrorDetails (after the HTTP headers).
+        # Callers match on the exception message, so surface it there as "[Code] : message".
+        $graphError = $null
+        if ("$($_.ErrorDetails.Message)" -match '(?s)(\{\s*"error".*\})') {
+            try { $graphError = ($matches[1] | ConvertFrom-Json -ErrorAction Stop).error } catch { }
+        }
+        if ($graphError.code) {
+            throw [System.Exception]::new("[$($graphError.code)] : $($graphError.message)", $_.Exception)
+        }
+        throw
+    }
+}
+
 # OPTIMIZATION: Batch load ALL role definitions at once (called once after auth)
 function Initialize-RoleDefinitionCache {
     if ($script:RoleDefinitionsBatched) {
@@ -534,7 +580,7 @@ function Initialize-RoleDefinitionCache {
     
     try {
         Write-Host "📦 Loading role definitions..." -ForegroundColor Cyan -NoNewline
-        $allRoleDefs = Get-MgRoleManagementDirectoryRoleDefinition -All
+        $allRoleDefs = @(Invoke-PIMDirectoryRequest -Resource "roleDefinitions" -All)
         $script:RoleDefinitionCache = @{}
         foreach ($roleDef in $allRoleDefs) {
             $script:RoleDefinitionCache[$roleDef.Id] = $roleDef
@@ -562,7 +608,7 @@ function Get-CachedRoleDefinition {
     
     # Fallback: Fetch individually if not in cache (shouldn't happen after batch load)
     try {
-        $roleDefinition = Get-MgRoleManagementDirectoryRoleDefinition -UnifiedRoleDefinitionId $RoleId
+        $roleDefinition = Invoke-PIMDirectoryRequest -Resource "roleDefinitions/$RoleId"
         $script:RoleDefinitionCache[$RoleId] = $roleDefinition
         return $roleDefinition
     } catch {
@@ -1294,7 +1340,7 @@ function Start-RoleDeactivationWorkflowWithCheck {
         
         while (-not $done -and $retryCount -lt $maxRetries) {
             try {
-                $result = New-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -BodyParameter $deactivationRequest -ErrorAction Stop
+                $result = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests" -Method POST -Body $deactivationRequest
                 if ($result) {
                     Write-Host "✅ Successfully deactivated: $roleName" -ForegroundColor Green
                     $successCount++
@@ -1557,7 +1603,7 @@ function Start-RoleDeactivationWorkflowWithCheck {
             
             while (-not $deactivationSuccess -and $retryCount -lt $maxRetries) {
                 try {
-                    $result = New-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -BodyParameter $deactivationRequest -ErrorAction Stop
+                    $result = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests" -Method POST -Body $deactivationRequest
                     $deactivationSuccess = $true
                     
                     if ($result) {
@@ -2147,7 +2193,7 @@ function Show-PIMGlobalHeader {
             
             while (-not $done -and $retryCount -lt $maxRetries) {
                 try {
-                    $result = New-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -BodyParameter $activationRequest -ErrorAction Stop
+                    $result = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests" -Method POST -Body $activationRequest
                     if ($result) {
                         # Check the status - PendingApproval means it needs approval, Provisioned/Granted means success
                         if ($result.Status -eq "PendingApproval") {
@@ -2172,7 +2218,7 @@ function Show-PIMGlobalHeader {
                     } elseif ($errorMsg -like "*PendingRoleAssignmentRequest*") {
                         # Role has a pending activation request - check if it's actually active now
                         try {
-                            $activeCheck = Get-MgRoleManagementDirectoryRoleAssignmentScheduleInstance -Filter "principalId eq '$CurrentUserId' and roleDefinitionId eq '$($role.RoleDefinitionId)'" -ErrorAction SilentlyContinue
+                            $activeCheck = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleInstances?`$filter=principalId eq '$CurrentUserId' and roleDefinitionId eq '$($role.RoleDefinitionId)'"
                             if ($activeCheck) {
                                 Write-Host "✅ Role activated: $roleName" -ForegroundColor Green
                                 $successCount++
@@ -2216,7 +2262,7 @@ function Show-PIMGlobalHeader {
                                     Connect-MgGraph -AccessToken $secureToken -NoWelcome -ErrorAction Stop
                                     
                                     # Retry the activation request
-                                    $result = New-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -BodyParameter $activationRequest -ErrorAction Stop
+                                    $result = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests" -Method POST -Body $activationRequest
                                     if ($result) {
                                         Write-Host "✅ Role activation submitted for: $roleName" -ForegroundColor Green
                                         $successCount++
@@ -2379,22 +2425,8 @@ function Show-PIMGlobalHeader {
         }
     }
     
-    # Advanced: Async operations for background processing
-    function Start-AsyncOperation {
-        param(
-            [scriptblock]$Operation,
-            [string]$Name = "AsyncOp",
-            [hashtable]$Parameters = @{}
-        )
-        
-        # PowerShell 7+ job-based async simulation
-        $job = Start-Job -ScriptBlock $Operation -ArgumentList $Parameters -Name $Name
-        return $job
-    }
-    
-    # Advanced: Predictive caching based on usage patterns
+    # Advanced: Data access tracking
     $global:AccessPatterns = @{}
-    $global:PredictiveCache = @{}
     
     function Update-DataAccessPattern {
         param([string]$Key, [string]$Operation = "read")
@@ -2418,49 +2450,6 @@ function Show-PIMGlobalHeader {
         if ($pattern.AccessTimes.Count -gt 10) {
             $pattern.AccessTimes = $pattern.AccessTimes[-10..-1]
             $pattern.Operations = $pattern.Operations[-10..-1]
-        }
-    }
-    
-    function Get-PredictiveCacheKeys {
-        # Return keys that are likely to be accessed soon based on patterns
-        $hotKeys = $global:AccessPatterns.Keys | Where-Object {
-            $pattern = $global:AccessPatterns[$_]
-            $pattern.Count -gt 2 -and
-            ((Get-Date) - $pattern.LastAccessed).TotalMinutes -lt 15
-        } | Sort-Object { $global:AccessPatterns[$_].Count } -Descending
-        
-        return $hotKeys | Select-Object -First 5
-    }
-    
-    function Start-PredictivePreload {
-        # Background job to preload likely-needed data
-        $predictiveKeys = Get-PredictiveCacheKeys
-        
-        foreach ($key in $predictiveKeys) {
-            if (-not $global:PredictiveCache.ContainsKey($key)) {
-                # Start async preload based on key pattern
-                if ($key -match "schedule") {
-                    $job = Start-AsyncOperation -Name "Preload_$key" -Operation {
-                        # Preload schedule data
-                        try {
-                            Get-MgRoleManagementDirectoryRoleAssignmentSchedule -All | Select-Object -First 50
-                        } catch { $null }
-                    }
-                    $global:PredictiveCache[$key] = @{ Job = $job; StartTime = Get-Date }
-                }
-            }
-        }
-        
-        # Clean up old preload jobs
-        $expiredKeys = $global:PredictiveCache.Keys | Where-Object {
-            ((Get-Date) - $global:PredictiveCache[$_].StartTime).TotalMinutes -gt 5
-        }
-        foreach ($key in $expiredKeys) {
-            if ($global:PredictiveCache[$key].Job) {
-                Stop-Job $global:PredictiveCache[$key].Job -ErrorAction SilentlyContinue
-                Remove-Job $global:PredictiveCache[$key].Job -ErrorAction SilentlyContinue
-            }
-            $global:PredictiveCache.Remove($key)
         }
     }
     
@@ -2496,14 +2485,14 @@ function Show-PIMGlobalHeader {
         try {
             Add-PerformanceMetric -Type "APICallCount"
             # Get schedule requests (for activation timestamps) instead of just schedules - OPTIMIZED
-            $freshSchedules = Get-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -Filter "PrincipalId eq '$CurrentUserId'" -Top 50
+            $freshSchedules = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests?`$filter=principalId eq '$CurrentUserId'&`$top=50"
             
             # Return fresh data without caching
             return $freshSchedules
         } catch {
             Write-Host "⚠️ Filter not supported, falling back to full fetch..." -ForegroundColor Yellow
             # Fallback to original method if filter not supported - EXACT MATCH TO PROGRESS.PS1
-            $freshSchedules = Get-MgRoleManagementDirectoryRoleAssignmentSchedule -All | Where-Object { 
+            $freshSchedules = Invoke-PIMDirectoryRequest -Resource "roleAssignmentSchedules" -All | Where-Object { 
                 $_.PrincipalId -eq $CurrentUserId 
             }
             return $freshSchedules
@@ -2787,10 +2776,9 @@ function Show-PIMGlobalHeader {
                 # Optimized delay to prevent excessive CPU usage
                 Start-Sleep -Milliseconds 250
                 
-                # Periodic memory optimization and predictive preload (every ~40 seconds)
+                # Periodic memory optimization (every ~40 seconds)
                 if ((Get-Random -Maximum 160) -eq 1) {
                     Optimize-Memory
-                    Start-PredictivePreload
                 }
                 
         } while ($true)
@@ -3391,7 +3379,7 @@ function Show-PIMGlobalHeader {
         
         try {
             # ULTRA FAST: Just get recent requests with a limit to avoid long waits
-            $recentRequests = Get-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -Filter "PrincipalId eq '$CurrentUserId'" -Top 10
+            $recentRequests = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests?`$filter=principalId eq '$CurrentUserId'&`$top=10"
             
             # Only consider requests from the last 24 hours to avoid stale data
             $cutoffTime = (Get-Date).AddHours(-24)
@@ -3828,7 +3816,7 @@ function Start-RoleDeactivationWorkflow {
             
             while (-not $deactivationSuccess -and $retryCount -lt $maxRetries) {
                 try {
-                    $result = New-MgRoleManagementDirectoryRoleAssignmentScheduleRequest -BodyParameter $deactivationRequest -ErrorAction Stop
+                    $result = Invoke-PIMDirectoryRequest -Resource "roleAssignmentScheduleRequests" -Method POST -Body $deactivationRequest
                     $deactivationSuccess = $true
                     
                     if ($result) {
@@ -7180,7 +7168,7 @@ function Start-GroupsPIMWorkflow {
         Write-Host "Loading: " -NoNewline -ForegroundColor Gray
         Write-Host "$module" -ForegroundColor White
 
-        Import-Module $module -Force -ErrorAction SilentlyContinue
+        Import-Module $module -ErrorAction SilentlyContinue
     }
 
     Write-Host ""
@@ -7243,10 +7231,7 @@ function Start-EntraPIMWorkflow {
     }
 
     $requiredGraphModules = @(
-        "Az.Accounts",
-        "Microsoft.Graph.Authentication",
-        "Microsoft.Graph.Identity.DirectoryManagement",
-        "Microsoft.Graph.Identity.Governance"
+        "Microsoft.Graph.Authentication"
     )
 
     Write-Host "Loading Microsoft Graph modules..." -ForegroundColor Cyan
@@ -7267,7 +7252,7 @@ function Start-EntraPIMWorkflow {
         Write-Host "Loading: " -NoNewline -ForegroundColor Gray
         Write-Host "$module" -ForegroundColor White
 
-        Import-Module $module -Force -ErrorAction SilentlyContinue
+        Import-Module $module -ErrorAction SilentlyContinue
     }
 
     Write-Host ""
@@ -7319,9 +7304,7 @@ function Start-EntraPIMWorkflow {
 function Install-Prerequisites {
     $allModules = @(
         "Az.Accounts",
-        "Microsoft.Graph.Authentication",
-        "Microsoft.Graph.Identity.DirectoryManagement",
-        "Microsoft.Graph.Identity.Governance"
+        "Microsoft.Graph.Authentication"
     )
 
     $modulesToInstall = @()
@@ -7393,9 +7376,10 @@ function Invoke-GracefulExit {
     Clear-Host
     Write-Host $Reason -ForegroundColor Yellow
 
+    # Only check modules that are loaded; calling their cmdlets would auto-import them on exit
     # Disconnect from Microsoft Graph if connected
     try {
-        $mgContext = Get-MgContext -ErrorAction SilentlyContinue
+        $mgContext = if (Get-Module -Name Microsoft.Graph.Authentication) { Get-MgContext -ErrorAction SilentlyContinue }
         if ($mgContext) {
             Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
             Write-Host "✅ Disconnected from Microsoft Graph." -ForegroundColor Green
@@ -7404,7 +7388,7 @@ function Invoke-GracefulExit {
 
     # Disconnect from Azure if connected
     try {
-        $azContext = Get-AzContext -ErrorAction SilentlyContinue
+        $azContext = if (Get-Module -Name Az.Accounts) { Get-AzContext -ErrorAction SilentlyContinue }
         if ($azContext) {
             Disconnect-AzAccount -ErrorAction SilentlyContinue | Out-Null
             Clear-AzContext -Force -ErrorAction SilentlyContinue | Out-Null

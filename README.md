@@ -139,8 +139,6 @@ When using a custom app registration, configure it with:
 - Required modules (auto-installed):
   - Az.Accounts
   - Microsoft.Graph.Authentication
-  - Microsoft.Graph.Identity.DirectoryManagement
-  - Microsoft.Graph.Identity.Governance
 
 ## Updating
 
