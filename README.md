@@ -139,8 +139,6 @@ When using a custom app registration, configure it with:
 - Required modules (auto-installed):
   - Az.Accounts
   - Microsoft.Graph.Authentication
-  - Microsoft.Graph.Identity.DirectoryManagement
-  - Microsoft.Graph.Identity.Governance
 
 ## Updating
 
@@ -176,6 +174,12 @@ The version check:
 ```powershell
 [System.Environment]::SetEnvironmentVariable('ENTRAPIM_DISABLE_UPDATE_CHECK', 'true', 'User')
 ```
+
+## What's New in 2.3.6
+
+- Much faster startup for Entra ID roles and Groups (fewer modules loaded)
+- Microsoft.Graph.Identity.Governance and Microsoft.Graph.Identity.DirectoryManagement are no longer required
+- Quitting no longer loads modules that were not in use
 
 ## What's New in 2.3.5
 
